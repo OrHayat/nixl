@@ -35,9 +35,9 @@ public:
           devId(dev_id),
           path(std::move(path)) {}
 
-    // Callers such as LMCache create a request per transfer, so the DFS handle is kept with
-    // the registration instead of a blocking lookup and open in every prepXfer. A
-    // read-write handle also serves reads. The handles are released with the registration.
+    // The DFS handle lives with the registration, so prepXfer, which callers such as LMCache
+    // run once per transfer, does not look up and open the file on storage. A read-write
+    // handle also serves reads. The handles are released with the registration.
     std::shared_ptr<iDfsObject>
     cachedObject(bool write) const {
         std::lock_guard<std::mutex> guard(lock_);
@@ -241,7 +241,25 @@ nixlDaosEngine::registerMem(const nixlBlobDesc &mem,
     }
 
     try {
-        out = new nixlDaosMetadata(mem.devId, objectPath(mem));
+        auto metadata = std::make_unique<nixlDaosMetadata>(mem.devId, objectPath(mem));
+
+        // Open now, creating the file unless the backend is read-only, so that a stuck
+        // storage blocks registration rather than every new transfer. On failure the open
+        // is left to prepXfer, which reports the error as before.
+        bool write = true;
+        std::shared_ptr<iDfsObject> object;
+        int rc = client_->open(metadata->path, write, object);
+        if (rc == EROFS) {
+            write = false;
+            rc = client_->open(metadata->path, write, object);
+        }
+        if (rc == 0 && object) {
+            metadata->cacheObject(write, std::move(object));
+        } else {
+            NIXL_DEBUG << "libdfs open deferred to transfer for '" << metadata->path << "': " << rc;
+        }
+
+        out = metadata.release();
         return NIXL_SUCCESS;
     }
     catch (const std::exception &e) {
