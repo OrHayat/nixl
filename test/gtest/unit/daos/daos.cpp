@@ -25,9 +25,18 @@ namespace {
 
 class MockDfsObject final : public iDfsObject {
 public:
-    explicit MockDfsObject(std::string path) : path(std::move(path)) {}
+    MockDfsObject(std::string path, std::shared_ptr<std::atomic<size_t>> releases)
+        : path(std::move(path)),
+          releases_(std::move(releases)) {}
+
+    ~MockDfsObject() override {
+        releases_->fetch_add(1, std::memory_order_relaxed);
+    }
 
     std::string path;
+
+private:
+    std::shared_ptr<std::atomic<size_t>> releases_;
 };
 
 class MockDfsClient final : public iDfsClient {
@@ -40,9 +49,13 @@ public:
             return ENOENT;
         }
         files_[key];
-        object = std::make_shared<MockDfsObject>(key);
+        object = std::make_shared<MockDfsObject>(key, releases);
+        opens.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
+
+    std::atomic<size_t> opens{0};
+    std::shared_ptr<std::atomic<size_t>> releases = std::make_shared<std::atomic<size_t>>(0);
 
     int
     submitRead(const std::shared_ptr<iDfsObject> &object,
@@ -289,6 +302,69 @@ TEST_F(DaosEngineTest, WritesAndReadsAtOffset) {
     EXPECT_EQ(waitFor(*engine_, read_handle), NIXL_SUCCESS);
     EXPECT_EQ(destination, source);
     EXPECT_EQ(engine_->releaseReqH(read_handle), NIXL_SUCCESS);
+    EXPECT_EQ(engine_->deregisterMem(metadata), NIXL_SUCCESS);
+}
+
+TEST_F(DaosEngineTest, ReusesOpenHandleAcrossRequests) {
+    nixlBlobDesc registration(0, 16, 7, "kv/0");
+    nixlBackendMD *metadata = nullptr;
+    ASSERT_EQ(engine_->registerMem(registration, OBJ_SEG, metadata), NIXL_SUCCESS);
+
+    std::vector<char> buffer(4, 'k');
+    nixl_meta_dlist_t local(DRAM_SEG);
+    nixl_meta_dlist_t remote(OBJ_SEG);
+    local.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(buffer.data()), buffer.size(), 0));
+    remote.addDesc(nixlMetaDesc(0, buffer.size(), 7, metadata));
+
+    // A new request per transfer, as LMCache makes them
+    for (const nixl_xfer_op_t operation : {NIXL_WRITE, NIXL_WRITE, NIXL_READ}) {
+        nixlBackendReqH *handle = nullptr;
+        ASSERT_EQ(engine_->prepXfer(operation, local, remote, init_.localAgent, handle),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(engine_->postXfer(operation, local, remote, init_.localAgent, handle),
+                  NIXL_IN_PROG);
+        EXPECT_EQ(waitFor(*engine_, handle), NIXL_SUCCESS);
+        EXPECT_EQ(engine_->releaseReqH(handle), NIXL_SUCCESS);
+    }
+    EXPECT_EQ(client_->opens.load(), 1u);
+    EXPECT_EQ(client_->releases->load(), 0u);
+
+    EXPECT_EQ(engine_->deregisterMem(metadata), NIXL_SUCCESS);
+    EXPECT_EQ(client_->releases->load(), 1u);
+}
+
+TEST_F(DaosEngineTest, OpensReadWriteHandleAfterReadOnlyHandle) {
+    std::shared_ptr<iDfsObject> seed;
+    ASSERT_EQ(client_->open("kv/1", true, seed), 0);
+    std::vector<char> data(4, 's');
+    ASSERT_EQ(
+        client_->submitWrite(
+            seed, reinterpret_cast<uintptr_t>(data.data()), data.size(), 0, [](int, size_t) {}),
+        0);
+    seed.reset();
+    const size_t opens_before = client_->opens.load();
+
+    nixlBlobDesc registration(0, 16, 8, "kv/1");
+    nixlBackendMD *metadata = nullptr;
+    ASSERT_EQ(engine_->registerMem(registration, OBJ_SEG, metadata), NIXL_SUCCESS);
+
+    std::vector<char> buffer(4, 'r');
+    nixl_meta_dlist_t local(DRAM_SEG);
+    nixl_meta_dlist_t remote(OBJ_SEG);
+    local.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(buffer.data()), buffer.size(), 0));
+    remote.addDesc(nixlMetaDesc(0, buffer.size(), 8, metadata));
+
+    // read (opens read-only), write (opens read-write), read (reuses read-write)
+    for (const nixl_xfer_op_t operation : {NIXL_READ, NIXL_WRITE, NIXL_READ}) {
+        nixlBackendReqH *handle = nullptr;
+        ASSERT_EQ(engine_->prepXfer(operation, local, remote, init_.localAgent, handle),
+                  NIXL_SUCCESS);
+        ASSERT_EQ(engine_->postXfer(operation, local, remote, init_.localAgent, handle),
+                  NIXL_IN_PROG);
+        EXPECT_EQ(waitFor(*engine_, handle), NIXL_SUCCESS);
+        EXPECT_EQ(engine_->releaseReqH(handle), NIXL_SUCCESS);
+    }
+    EXPECT_EQ(client_->opens.load() - opens_before, 2u);
     EXPECT_EQ(engine_->deregisterMem(metadata), NIXL_SUCCESS);
 }
 

@@ -6,6 +6,7 @@
 #include "daos_backend.h"
 
 #include <atomic>
+#include <mutex>
 #include <cerrno>
 #include <optional>
 #include <stdexcept>
@@ -34,8 +35,31 @@ public:
           devId(dev_id),
           path(std::move(path)) {}
 
+    // Callers such as LMCache create a request per transfer, so the DFS handle is kept with
+    // the registration instead of a blocking lookup and open in every prepXfer. A
+    // read-write handle also serves reads. The handles are released with the registration.
+    std::shared_ptr<iDfsObject>
+    cachedObject(bool write) const {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (readWrite_ || write) {
+            return readWrite_;
+        }
+        return readOnly_;
+    }
+
+    void
+    cacheObject(bool write, std::shared_ptr<iDfsObject> object) const {
+        std::lock_guard<std::mutex> guard(lock_);
+        (write ? readWrite_ : readOnly_) = std::move(object);
+    }
+
     uint64_t devId;
     std::string path;
+
+private:
+    mutable std::mutex lock_;
+    mutable std::shared_ptr<iDfsObject> readWrite_;
+    mutable std::shared_ptr<iDfsObject> readOnly_;
 };
 
 class nixlDaosBackendReqH final : public nixlBackendReqH {
@@ -272,11 +296,15 @@ nixlDaosEngine::prepXfer(const nixl_xfer_op_t &operation,
     operations.reserve(local.descCount());
     for (int i = 0; i < local.descCount(); ++i) {
         const auto *metadata = static_cast<const nixlDaosMetadata *>(remote[i].metadataP);
-        std::shared_ptr<iDfsObject> object;
-        const int rc = client_->open(metadata->path, operation == NIXL_WRITE, object);
-        if (rc != 0 || !object) {
-            NIXL_ERROR << "libdfs open failed for '" << metadata->path << "': " << rc;
-            return NIXL_ERR_BACKEND;
+        const bool write = operation == NIXL_WRITE;
+        std::shared_ptr<iDfsObject> object = metadata->cachedObject(write);
+        if (!object) {
+            const int rc = client_->open(metadata->path, write, object);
+            if (rc != 0 || !object) {
+                NIXL_ERROR << "libdfs open failed for '" << metadata->path << "': " << rc;
+                return NIXL_ERR_BACKEND;
+            }
+            metadata->cacheObject(write, object);
         }
         operations.push_back(
             {local[i].addr, local[i].len, remote[i].addr, metadata->path, std::move(object)});
