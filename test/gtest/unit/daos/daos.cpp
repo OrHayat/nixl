@@ -74,6 +74,7 @@ public:
                uintptr_t data_ptr,
                size_t data_len,
                uint64_t offset,
+               int,
                completion_t completion) override {
         if (shouldBackpressure()) {
             return EAGAIN;
@@ -101,6 +102,7 @@ public:
                 uintptr_t data_ptr,
                 size_t data_len,
                 uint64_t offset,
+                int,
                 completion_t completion) override {
         if (shouldBackpressure()) {
             return EAGAIN;
@@ -240,7 +242,7 @@ TEST_F(DaosEngineTest, ReportsObjectStorageCapabilities) {
     EXPECT_TRUE(engine_->supportsLocal());
     EXPECT_FALSE(engine_->supportsRemote());
     EXPECT_FALSE(engine_->supportsCapability(nixl_backend_capability_t::NOTIF));
-    EXPECT_EQ(engine_->getSupportedMems(), (nixl_mem_list_t{DRAM_SEG, OBJ_SEG}));
+    EXPECT_EQ(engine_->getSupportedMems(), nixlDaosEngine::supportedMems());
 }
 
 TEST_F(DaosEngineTest, ReportsEventQueueTuningParameters) {

@@ -191,6 +191,10 @@ private:
         size_t expectedSize = 0;
         uint64_t offset = 0;
         bool read = false;
+#ifdef NIXL_DAOS_HAVE_GPU
+        bool gpu = false;
+        daos_mem_attr_t mem{};
+#endif
         std::shared_ptr<iDfsObject> object;
         completion_t completion;
     };
@@ -393,7 +397,21 @@ private:
             io.release();
 
             const auto object = std::static_pointer_cast<libDfsObject>(raw->object);
-            if (raw->read) {
+#ifdef NIXL_DAOS_HAVE_GPU
+            if (raw->gpu && raw->read) {
+                rc = dfs_read_gpu(dfs_,
+                                  object->get(),
+                                  &raw->sgl,
+                                  raw->offset,
+                                  &raw->readSize,
+                                  &raw->mem,
+                                  &raw->event);
+            } else if (raw->gpu) {
+                rc = dfs_write_gpu(
+                    dfs_, object->get(), &raw->sgl, raw->offset, &raw->mem, &raw->event);
+            } else
+#endif
+                if (raw->read) {
                 rc = dfs_read(
                     dfs_, object->get(), &raw->sgl, raw->offset, &raw->readSize, &raw->event);
             } else {
@@ -719,8 +737,9 @@ public:
                uintptr_t data_ptr,
                size_t data_len,
                uint64_t offset,
+               int gpu_device,
                completion_t completion) override {
-        return submit(object, data_ptr, data_len, offset, true, std::move(completion));
+        return submit(object, data_ptr, data_len, offset, true, gpu_device, std::move(completion));
     }
 
     int
@@ -728,11 +747,13 @@ public:
                 uintptr_t data_ptr,
                 size_t data_len,
                 uint64_t offset,
+                int gpu_device,
                 completion_t completion) override {
         if (readOnly_) {
             return EROFS;
         }
-        return submit(object, data_ptr, data_len, offset, false, std::move(completion));
+        return submit(
+            object, data_ptr, data_len, offset, false, gpu_device, std::move(completion));
     }
 
     int
@@ -779,12 +800,18 @@ private:
            size_t data_len,
            uint64_t offset,
            bool read,
+           int gpu_device,
            completion_t completion) {
         if (!std::dynamic_pointer_cast<libDfsObject>(object) || !completion ||
             (data_len != 0 && data_ptr == 0) ||
             data_len > std::numeric_limits<daos_size_t>::max()) {
             return EINVAL;
         }
+#ifndef NIXL_DAOS_HAVE_GPU
+        if (gpu_device >= 0) {
+            return ENOTSUP;
+        }
+#endif
         if (data_len == 0) {
             completion(0, 0);
             return 0;
@@ -794,6 +821,13 @@ private:
         io->expectedSize = data_len;
         io->offset = offset;
         io->read = read;
+#ifdef NIXL_DAOS_HAVE_GPU
+        if (gpu_device >= 0) {
+            io->gpu = true;
+            io->mem.ma_mem_type = DAOS_MEM_TYPE_CUDA;
+            io->mem.ma_device_id = static_cast<uint64_t>(gpu_device);
+        }
+#endif
         io->object = object;
         io->completion = std::move(completion);
         d_iov_set(&io->iov, reinterpret_cast<void *>(data_ptr), data_len);

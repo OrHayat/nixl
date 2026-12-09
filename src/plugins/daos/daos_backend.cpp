@@ -5,6 +5,7 @@
 
 #include "daos_backend.h"
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <cerrno>
@@ -24,6 +25,7 @@ struct daosOperation {
     uintptr_t data_ptr;
     size_t data_len;
     uint64_t offset;
+    int gpuDevice; // CUDA device of a VRAM_SEG buffer, -1 for DRAM_SEG
     std::string path;
     std::shared_ptr<iDfsObject> object;
 };
@@ -125,7 +127,10 @@ validateTransfer(const nixl_xfer_op_t operation,
     if (remote_agent != local_agent) {
         return NIXL_ERR_INVALID_PARAM;
     }
-    if (local.getType() != DRAM_SEG || remote.getType() != OBJ_SEG) {
+    const nixl_mem_list_t mems = nixlDaosEngine::supportedMems();
+    if (local.getType() == OBJ_SEG ||
+        std::find(mems.begin(), mems.end(), local.getType()) == mems.end() ||
+        remote.getType() != OBJ_SEG) {
         return NIXL_ERR_INVALID_PARAM;
     }
     if (local.descCount() == 0 || local.descCount() != remote.descCount()) {
@@ -164,9 +169,11 @@ submitPending(iDfsClient &client, nixlDaosBackendReqH *request) {
         int rc;
         try {
             if (request->operation_ == NIXL_WRITE) {
-                rc = client.submitWrite(op.object, op.data_ptr, op.data_len, op.offset, completion);
+                rc = client.submitWrite(
+                    op.object, op.data_ptr, op.data_len, op.offset, op.gpuDevice, completion);
             } else {
-                rc = client.submitRead(op.object, op.data_ptr, op.data_len, op.offset, completion);
+                rc = client.submitRead(
+                    op.object, op.data_ptr, op.data_len, op.offset, op.gpuDevice, completion);
             }
         }
         catch (const std::exception &e) {
@@ -233,9 +240,15 @@ nixlDaosEngine::registerMem(const nixlBlobDesc &mem,
                             const nixl_mem_t &nixl_mem,
                             nixlBackendMD *&out) {
     out = nullptr;
+    // Host and GPU buffers need no registration: CaRT registers them per I/O
     if (nixl_mem == DRAM_SEG) {
         return NIXL_SUCCESS;
     }
+#ifdef NIXL_DAOS_HAVE_GPU
+    if (nixl_mem == VRAM_SEG) {
+        return NIXL_SUCCESS;
+    }
+#endif
     if (nixl_mem != OBJ_SEG) {
         return NIXL_ERR_NOT_SUPPORTED;
     }
@@ -324,8 +337,14 @@ nixlDaosEngine::prepXfer(const nixl_xfer_op_t &operation,
             }
             metadata->cacheObject(write, object);
         }
-        operations.push_back(
-            {local[i].addr, local[i].len, remote[i].addr, metadata->path, std::move(object)});
+        const int gpu_device =
+            local.getType() == VRAM_SEG ? static_cast<int>(local[i].devId) : -1;
+        operations.push_back({local[i].addr,
+                              local[i].len,
+                              remote[i].addr,
+                              gpu_device,
+                              metadata->path,
+                              std::move(object)});
     }
     handle = new nixlDaosBackendReqH(operation, std::move(operations), syncMode_);
     return NIXL_SUCCESS;

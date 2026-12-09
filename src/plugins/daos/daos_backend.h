@@ -20,9 +20,18 @@ public:
     static nixl_b_params_t
     getPluginParams();
 
+    static nixl_mem_list_t
+    supportedMems() {
+#ifdef NIXL_DAOS_HAVE_GPU
+        return {DRAM_SEG, VRAM_SEG, OBJ_SEG};
+#else
+        return {DRAM_SEG, OBJ_SEG};
+#endif
+    }
+
     nixl_mem_list_t
     getSupportedMems() const override {
-        return {DRAM_SEG, OBJ_SEG};
+        return supportedMems();
     }
 
     nixl_status_t
