@@ -34,7 +34,8 @@ public:
     open(std::string_view path, bool write, std::shared_ptr<iDfsObject> &object) = 0;
 
     /**
-     * Submit an asynchronous read. A zero return accepts the operation and
+     * Submit an asynchronous read. gpu_device is the CUDA device of a GPU
+     * buffer, or -1 for host memory. A zero return accepts the operation and
      * must invoke completion exactly once. A nonzero return rejects it and
      * must not invoke completion.
      */
@@ -43,6 +44,7 @@ public:
                uintptr_t data_ptr,
                size_t data_len,
                uint64_t offset,
+               int gpu_device,
                completion_t completion) = 0;
 
     /**
@@ -54,6 +56,7 @@ public:
                 uintptr_t data_ptr,
                 size_t data_len,
                 uint64_t offset,
+                int gpu_device,
                 completion_t completion) = 0;
 
     virtual int

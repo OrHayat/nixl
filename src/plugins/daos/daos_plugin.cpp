@@ -15,7 +15,7 @@ createStaticDAOSPlugin() {
                                  "DAOS",
                                  "0.1.0",
                                  nixlDaosEngine::getPluginParams(),
-                                 {DRAM_SEG, OBJ_SEG});
+                                 nixlDaosEngine::supportedMems());
 }
 #else
 extern "C" NIXL_PLUGIN_EXPORT nixlBackendPlugin *
@@ -24,7 +24,7 @@ nixl_plugin_init() {
                                  "DAOS",
                                  "0.1.0",
                                  nixlDaosEngine::getPluginParams(),
-                                 {DRAM_SEG, OBJ_SEG});
+                                 nixlDaosEngine::supportedMems());
 }
 
 extern "C" NIXL_PLUGIN_EXPORT void
