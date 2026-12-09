@@ -6,6 +6,7 @@
 #include "daos_backend.h"
 
 #include <atomic>
+#include <mutex>
 #include <cerrno>
 #include <optional>
 #include <stdexcept>
@@ -34,8 +35,31 @@ public:
           devId(dev_id),
           path(std::move(path)) {}
 
+    // The DFS handle lives with the registration, so prepXfer, which callers such as LMCache
+    // run once per transfer, does not look up and open the file on storage. A read-write
+    // handle also serves reads. The handles are released with the registration.
+    std::shared_ptr<iDfsObject>
+    cachedObject(bool write) const {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (readWrite_ || write) {
+            return readWrite_;
+        }
+        return readOnly_;
+    }
+
+    void
+    cacheObject(bool write, std::shared_ptr<iDfsObject> object) const {
+        std::lock_guard<std::mutex> guard(lock_);
+        (write ? readWrite_ : readOnly_) = std::move(object);
+    }
+
     uint64_t devId;
     std::string path;
+
+private:
+    mutable std::mutex lock_;
+    mutable std::shared_ptr<iDfsObject> readWrite_;
+    mutable std::shared_ptr<iDfsObject> readOnly_;
 };
 
 class nixlDaosBackendReqH final : public nixlBackendReqH {
@@ -217,7 +241,25 @@ nixlDaosEngine::registerMem(const nixlBlobDesc &mem,
     }
 
     try {
-        out = new nixlDaosMetadata(mem.devId, objectPath(mem));
+        auto metadata = std::make_unique<nixlDaosMetadata>(mem.devId, objectPath(mem));
+
+        // Open now, creating the file unless the backend is read-only, so that a stuck
+        // storage blocks registration rather than every new transfer. On failure the open
+        // is left to prepXfer, which reports the error as before.
+        bool write = true;
+        std::shared_ptr<iDfsObject> object;
+        int rc = client_->open(metadata->path, write, object);
+        if (rc == EROFS) {
+            write = false;
+            rc = client_->open(metadata->path, write, object);
+        }
+        if (rc == 0 && object) {
+            metadata->cacheObject(write, std::move(object));
+        } else {
+            NIXL_DEBUG << "libdfs open deferred to transfer for '" << metadata->path << "': " << rc;
+        }
+
+        out = metadata.release();
         return NIXL_SUCCESS;
     }
     catch (const std::exception &e) {
@@ -272,11 +314,15 @@ nixlDaosEngine::prepXfer(const nixl_xfer_op_t &operation,
     operations.reserve(local.descCount());
     for (int i = 0; i < local.descCount(); ++i) {
         const auto *metadata = static_cast<const nixlDaosMetadata *>(remote[i].metadataP);
-        std::shared_ptr<iDfsObject> object;
-        const int rc = client_->open(metadata->path, operation == NIXL_WRITE, object);
-        if (rc != 0 || !object) {
-            NIXL_ERROR << "libdfs open failed for '" << metadata->path << "': " << rc;
-            return NIXL_ERR_BACKEND;
+        const bool write = operation == NIXL_WRITE;
+        std::shared_ptr<iDfsObject> object = metadata->cachedObject(write);
+        if (!object) {
+            const int rc = client_->open(metadata->path, write, object);
+            if (rc != 0 || !object) {
+                NIXL_ERROR << "libdfs open failed for '" << metadata->path << "': " << rc;
+                return NIXL_ERR_BACKEND;
+            }
+            metadata->cacheObject(write, object);
         }
         operations.push_back(
             {local[i].addr, local[i].len, remote[i].addr, metadata->path, std::move(object)});
