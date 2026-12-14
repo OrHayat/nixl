@@ -63,8 +63,9 @@ class for the container topology and redundancy factor. These settings and
 file. Regular DFS files remain `DAOS_OT_ARRAY_BYTE` objects; libdfs selects that
 object type internally.
 
-Parent directories must exist. Writes create the final file if it is absent and
-support arbitrary offsets. Reads must return the full requested range; a short
+Parent directories must exist. Registering an `OBJ_SEG` descriptor opens the
+file and, unless `read_only` is set, creates it if absent, so a registered
+object exists before it is first written. Writes support arbitrary offsets. Reads must return the full requested range; a short
 read completes with `NIXL_ERR_BACKEND`.
 
 ## C++ usage sketch
@@ -96,7 +97,8 @@ auto status = agent.createBackend("DAOS", params, backend);
 ## Initial implementation limits
 
 - Host memory only; there is no direct GPU-memory path yet.
-- `prepXfer` performs the blocking path lookup/open and retains each DFS object.
+- `registerMem` performs the blocking path lookup/open and keeps the DFS object
+  until deregistration; `prepXfer` opens the file only if that open failed.
   `postXfer` distributes operations round-robin across bounded EQ lanes.
 - Each lane owns one DAOS event queue and its network context. When NIXL progress
   threads are enabled, each lane also owns a thread that alternates bounded
