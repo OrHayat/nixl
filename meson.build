@@ -15,6 +15,7 @@
 
 project('nixl', 'CPP', version: '1.6.0',
     default_options: ['buildtype=release',
+                'b_ndebug=if-release',
                 'werror=true',
                 'cpp_std=c++20',
                 'prefix=/opt/nvidia/nvda_nixl'],
