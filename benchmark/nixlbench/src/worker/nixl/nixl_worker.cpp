@@ -1277,26 +1277,31 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         std::cout << "Using " << num_threads * num_devices << " objects of " << buffer_size
                   << " bytes" << std::endl;
 
+        // One object per batch entry, so a batch never targets the same object twice
+        const size_t max_batch = xferBenchConfig::max_batch_size;
         for (int list_idx = 0; list_idx < num_threads; list_idx++) {
             std::vector<xferBenchIOV> iov_list;
             for (i = 0; i < num_devices; i++) {
-                std::string unique_name = "nixlbench_obj" + std::to_string(list_idx) + "_" +
-                    std::to_string(i) + "_" + std::to_string(timestamp);
+                for (size_t b = 0; b < max_batch; b++) {
+                    std::string unique_name = "nixlbench_obj" + std::to_string(list_idx) + "_" +
+                        std::to_string(i) + "_b" + std::to_string(b) + "_" +
+                        std::to_string(timestamp);
 
-                if (xferBenchConfig::op_type == XFERBENCH_OP_READ) {
-                    if (!xferBenchUtils::putObj(buffer_size, unique_name)) {
-                        std::cerr << "Failed to put object: " << unique_name << std::endl;
-                        continue;
+                    if (xferBenchConfig::op_type == XFERBENCH_OP_READ) {
+                        if (!xferBenchUtils::putObj(buffer_size, unique_name)) {
+                            std::cerr << "Failed to put object: " << unique_name << std::endl;
+                            continue;
+                        }
                     }
-                }
 
-                int obj_dev_id = list_idx * num_devices + i;
-                auto basic_desc = initBasicDescObj(buffer_size, obj_dev_id, unique_name);
-                if (basic_desc) {
-                    if (xferBenchUtils::debugEnabled()) {
-                        std::cout << "Creating obj: " << unique_name << std::endl;
+                    int obj_dev_id = static_cast<int>((list_idx * num_devices + i) * max_batch + b);
+                    auto basic_desc = initBasicDescObj(buffer_size, obj_dev_id, unique_name);
+                    if (basic_desc) {
+                        if (xferBenchUtils::debugEnabled()) {
+                            std::cout << "Creating obj: " << unique_name << std::endl;
+                        }
+                        iov_list.push_back(basic_desc.value());
                     }
-                    iov_list.push_back(basic_desc.value());
                 }
             }
             nixl_reg_dlist_t desc_list = iovListToNixlRegDlist(iov_list, OBJ_SEG);
@@ -1413,7 +1418,13 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
             if (basic_desc) {
                 if (!remote_regs_.empty() &&
                     xferBenchConfig::backend != XFERBENCH_BACKEND_DOCA_MEMOS) {
-                    basic_desc.value().metaInfo = remote_regs_[list_idx].iovs()[i].metaInfo;
+                    // Object backends may register several objects per device (one per batch
+                    // entry); others, such as REDIS, register one
+                    const auto &remote = remote_regs_[list_idx].iovs();
+                    const size_t per_dev = xferBenchConfig::isObjStorageBackend() ?
+                        std::max<size_t>(1, remote.size() / num_devices) :
+                        1;
+                    basic_desc.value().metaInfo = remote[i * per_dev].metaInfo;
                 }
                 iov_list.push_back(basic_desc.value());
             }
@@ -1669,9 +1680,14 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
                     redis_remote.len = block_size;
                     remote_iov_list.push_back(redis_remote);
                 } else if (xferBenchConfig::isObjStorageBackend()) {
-                    std::optional<xferBenchIOV> basic_desc;
-                    int obj_dev_id = list_idx * xferBenchConfig::num_initiator_dev + iov.devId;
-                    basic_desc = initBasicDescObj(iov.len, obj_dev_id, iov.metaInfo);
+                    // Batch entry k of a device uses that device's k-th registered object
+                    const auto &objs = remote_regs_[list_idx].iovs();
+                    const size_t per_dev = xferBenchConfig::max_batch_size;
+                    const size_t dev =
+                        static_cast<size_t>(iov.devId) % xferBenchConfig::num_initiator_dev;
+                    const auto &obj = objs[dev * per_dev + (devidx % per_dev)];
+                    std::optional<xferBenchIOV> basic_desc =
+                        initBasicDescObj(iov.len, obj.devId, obj.metaInfo);
                     if (basic_desc) {
                         remote_iov_list.push_back(basic_desc.value());
                     }
