@@ -263,7 +263,8 @@ TEST_F(DaosEngineTest, CheckXferDrivesClientProgress) {
     std::array<char, 4> source{'d', 'a', 'o', 's'};
     nixl_meta_dlist_t local(DRAM_SEG);
     nixl_meta_dlist_t remote(OBJ_SEG);
-    local.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(source.data()), source.size(), 0));
+    local.addDesc(
+        nixlMetaDesc(reinterpret_cast<uintptr_t>(source.data()), source.size(), 0, nullptr));
     remote.addDesc(nixlMetaDesc(0, source.size(), 1, metadata));
 
     nixlBackendReqH *handle = nullptr;
@@ -286,7 +287,8 @@ TEST_F(DaosEngineTest, WritesAndReadsAtOffset) {
     std::vector<char> source{'n', 'i', 'x', 'l'};
     nixl_meta_dlist_t local_write(DRAM_SEG);
     nixl_meta_dlist_t remote_write(OBJ_SEG);
-    local_write.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(source.data()), source.size(), 0));
+    local_write.addDesc(
+        nixlMetaDesc(reinterpret_cast<uintptr_t>(source.data()), source.size(), 0, nullptr));
     remote_write.addDesc(nixlMetaDesc(3, source.size(), 7, metadata));
 
     nixlBackendReqH *write_handle = nullptr;
@@ -302,8 +304,8 @@ TEST_F(DaosEngineTest, WritesAndReadsAtOffset) {
     std::vector<char> destination(source.size());
     nixl_meta_dlist_t local_read(DRAM_SEG);
     nixl_meta_dlist_t remote_read(OBJ_SEG);
-    local_read.addDesc(
-        nixlMetaDesc(reinterpret_cast<uintptr_t>(destination.data()), destination.size(), 0));
+    local_read.addDesc(nixlMetaDesc(
+        reinterpret_cast<uintptr_t>(destination.data()), destination.size(), 0, nullptr));
     remote_read.addDesc(nixlMetaDesc(3, destination.size(), 7, metadata));
 
     nixlBackendReqH *read_handle = nullptr;
@@ -326,7 +328,8 @@ transferOnce(nixlDaosEngine &engine,
              nixlBackendMD *metadata) {
     nixl_meta_dlist_t local(DRAM_SEG);
     nixl_meta_dlist_t remote(OBJ_SEG);
-    local.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(buffer.data()), buffer.size(), 0));
+    local.addDesc(
+        nixlMetaDesc(reinterpret_cast<uintptr_t>(buffer.data()), buffer.size(), 0, nullptr));
     remote.addDesc(nixlMetaDesc(0, buffer.size(), dev_id, metadata));
 
     nixlBackendReqH *handle = nullptr;
@@ -419,7 +422,8 @@ TEST_F(DaosEngineTest, RepostsCompletedRequestHandle) {
     std::vector<char> source{'d', 'a', 'o', 's'};
     nixl_meta_dlist_t local(DRAM_SEG);
     nixl_meta_dlist_t remote(OBJ_SEG);
-    local.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(source.data()), source.size(), 0));
+    local.addDesc(
+        nixlMetaDesc(reinterpret_cast<uintptr_t>(source.data()), source.size(), 0, nullptr));
     remote.addDesc(nixlMetaDesc(0, source.size(), 1, metadata));
 
     nixlBackendReqH *handle = nullptr;
@@ -436,8 +440,8 @@ TEST_F(DaosEngineTest, RepostsCompletedRequestHandle) {
     std::vector<char> destination(source.size());
     nixl_meta_dlist_t local_read(DRAM_SEG);
     nixl_meta_dlist_t remote_read(OBJ_SEG);
-    local_read.addDesc(
-        nixlMetaDesc(reinterpret_cast<uintptr_t>(destination.data()), destination.size(), 0));
+    local_read.addDesc(nixlMetaDesc(
+        reinterpret_cast<uintptr_t>(destination.data()), destination.size(), 0, nullptr));
     remote_read.addDesc(nixlMetaDesc(0, destination.size(), 1, metadata));
 
     nixlBackendReqH *read_handle = nullptr;
@@ -459,8 +463,8 @@ TEST_F(DaosEngineTest, RetriesSubmissionBackpressure) {
     std::array<char, 8> source{'d', 'a', 'o', 's', 'n', 'i', 'x', 'l'};
     nixl_meta_dlist_t local(DRAM_SEG);
     nixl_meta_dlist_t remote(OBJ_SEG);
-    local.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(source.data()), 4, 0));
-    local.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(source.data() + 4), 4, 0));
+    local.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(source.data()), 4, 0, nullptr));
+    local.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(source.data() + 4), 4, 0, nullptr));
     remote.addDesc(nixlMetaDesc(0, 4, 1, metadata));
     remote.addDesc(nixlMetaDesc(4, 4, 1, metadata));
 
@@ -483,7 +487,8 @@ TEST_F(DaosEngineTest, ReleaseRetriesSubmissionBackpressure) {
     std::array<char, 4> source{'d', 'a', 'o', 's'};
     nixl_meta_dlist_t local(DRAM_SEG);
     nixl_meta_dlist_t remote(OBJ_SEG);
-    local.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(source.data()), source.size(), 0));
+    local.addDesc(
+        nixlMetaDesc(reinterpret_cast<uintptr_t>(source.data()), source.size(), 0, nullptr));
     remote.addDesc(nixlMetaDesc(0, source.size(), 1, metadata));
 
     nixlBackendReqH *handle = nullptr;
@@ -505,7 +510,8 @@ TEST_F(DaosEngineTest, RefusesToReleaseARequestBeforeEventCompletion) {
     std::vector<char> source{'d', 'a', 'o', 's'};
     nixl_meta_dlist_t local(DRAM_SEG);
     nixl_meta_dlist_t remote(OBJ_SEG);
-    local.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(source.data()), source.size(), 0));
+    local.addDesc(
+        nixlMetaDesc(reinterpret_cast<uintptr_t>(source.data()), source.size(), 0, nullptr));
     remote.addDesc(nixlMetaDesc(0, source.size(), 1, metadata));
 
     nixlBackendReqH *handle = nullptr;
@@ -524,6 +530,78 @@ TEST_F(DaosEngineTest, RefusesToReleaseARequestBeforeEventCompletion) {
     EXPECT_EQ(engine_->checkXfer(handle), NIXL_SUCCESS);
     EXPECT_EQ(engine_->releaseReqH(handle), NIXL_SUCCESS);
     EXPECT_EQ(engine_->deregisterMem(metadata), NIXL_SUCCESS);
+}
+
+class DaosBufferTest : public DaosEngineTest {
+protected:
+    void
+    SetUp() override {
+        DaosEngineTest::SetUp();
+        const auto address = reinterpret_cast<uintptr_t>(source_.data());
+        nixlBlobDesc buffer(address, source_.size(), 0, "");
+        nixlBlobDesc object(0, source_.size(), 1, "buffer");
+        ASSERT_EQ(engine_->registerMem(buffer, DRAM_SEG, bufferMD_), NIXL_SUCCESS);
+        ASSERT_EQ(engine_->registerMem(object, OBJ_SEG, objectMD_), NIXL_SUCCESS);
+        local_.addDesc(nixlMetaDesc(address, source_.size(), 0, bufferMD_));
+        remote_.addDesc(nixlMetaDesc(0, source_.size(), 1, objectMD_));
+        ASSERT_EQ(engine_->prepXfer(NIXL_WRITE, local_, remote_, init_.localAgent, handle_),
+                  NIXL_SUCCESS);
+    }
+
+    void
+    TearDown() override {
+        EXPECT_EQ(engine_->releaseReqH(handle_), NIXL_SUCCESS);
+        EXPECT_EQ(engine_->deregisterMem(objectMD_), NIXL_SUCCESS);
+    }
+
+    nixl_status_t
+    post() {
+        return engine_->postXfer(NIXL_WRITE, local_, remote_, init_.localAgent, handle_);
+    }
+
+    std::array<char, 4> source_{'d', 'a', 'o', 's'};
+    nixl_meta_dlist_t local_{DRAM_SEG};
+    nixl_meta_dlist_t remote_{OBJ_SEG};
+    nixlBackendMD *bufferMD_ = nullptr;
+    nixlBackendMD *objectMD_ = nullptr;
+    nixlBackendReqH *handle_ = nullptr;
+};
+
+TEST_F(DaosBufferTest, DeregisterWaitsForOperationsOnTheBuffer) {
+    client_->deferCompletions(true);
+    ASSERT_EQ(post(), NIXL_IN_PROG);
+
+    std::atomic<bool> deregistered{false};
+    std::thread deregister([&] {
+        EXPECT_EQ(engine_->deregisterMem(bufferMD_), NIXL_SUCCESS);
+        deregistered = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(deregistered);
+
+    client_->completeAll();
+    deregister.join();
+    EXPECT_EQ(engine_->checkXfer(handle_), NIXL_SUCCESS);
+}
+
+TEST_F(DaosBufferTest, DeregisterDoesNotWaitForUnsubmittedOperations) {
+    client_->backpressureOnSubmission(1);
+    ASSERT_EQ(post(), NIXL_IN_PROG);
+
+    EXPECT_EQ(engine_->deregisterMem(bufferMD_), NIXL_SUCCESS);
+    EXPECT_EQ(engine_->checkXfer(handle_), NIXL_ERR_BACKEND);
+    EXPECT_EQ(client_->submissionCount(), 1);
+}
+
+TEST_F(DaosBufferTest, RepostAfterDeregisterFails) {
+    ASSERT_EQ(post(), NIXL_IN_PROG);
+    EXPECT_EQ(engine_->checkXfer(handle_), NIXL_SUCCESS);
+
+    EXPECT_EQ(engine_->deregisterMem(bufferMD_), NIXL_SUCCESS);
+    client_->backpressureOnSubmission(0);
+    ASSERT_EQ(post(), NIXL_IN_PROG);
+    EXPECT_EQ(engine_->checkXfer(handle_), NIXL_ERR_BACKEND);
+    EXPECT_EQ(client_->submissionCount(), 0);
 }
 
 } // namespace
