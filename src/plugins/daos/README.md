@@ -107,6 +107,9 @@ auto status = agent.createBackend("DAOS", params, backend);
   until the event is polled and finalized.
 - DAOS event abort does not currently cancel internal operations. `releaseReqH`
   therefore returns `NIXL_ERR_NOT_ALLOWED` until every event completes.
+- Deregistering host memory waits for the DAOS operations running on it, so the caller
+  can free or reuse the memory afterwards. If DAOS does not answer, this blocks until it
+  does or gives up. Later operations on that memory complete with `NIXL_ERR_BACKEND`.
 - If every lane's `max_inflight_per_queue` is exhausted, submission is retried
   as completions free capacity. Already admitted descriptors continue normally.
 - CPU affinity is experimental and non-fatal: an invalid OS affinity operation
