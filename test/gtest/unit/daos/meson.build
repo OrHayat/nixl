@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 daos_unit_test_dep = declare_dependency(
-    sources: ['daos.cpp'],
+    sources: ['daos.cpp', 'daos_client.cpp'],
     include_directories: [
         nixl_inc_dirs,
         '../../../../src/plugins/daos',

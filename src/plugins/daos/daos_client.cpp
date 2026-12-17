@@ -280,8 +280,7 @@ private:
 
             if (!progressThreadEnabled_) {
                 NIXL_LOCK_GUARD(dataPathLock_);
-                if (stopping_.load(std::memory_order_acquire) ||
-                    pollError_.load(std::memory_order_acquire) != 0) {
+                if (stopping_.load(std::memory_order_acquire)) {
                     outstanding_.fetch_sub(1, std::memory_order_release);
                     return ESHUTDOWN;
                 }
@@ -291,8 +290,7 @@ private:
 
             try {
                 std::lock_guard<std::mutex> lock(queueMutex_);
-                if (stopping_.load(std::memory_order_acquire) ||
-                    pollError_.load(std::memory_order_acquire) != 0) {
+                if (stopping_.load(std::memory_order_acquire)) {
                     outstanding_.fetch_sub(1, std::memory_order_release);
                     return ESHUTDOWN;
                 }
@@ -367,9 +365,14 @@ private:
 
         void
         submitOne(std::unique_ptr<pendingIo> io) {
-            const int error = pollError_.load(std::memory_order_acquire);
-            if (error != 0 || stopping_.load(std::memory_order_acquire)) {
-                finish(std::move(io), error != 0 ? error : ESHUTDOWN, 0);
+            if (stopping_.load(std::memory_order_acquire)) {
+                finish(std::move(io), ESHUTDOWN, 0);
+                return;
+            }
+            // Try the event queue again after a failed poll: the error may have been
+            // temporary. While it persists, fail new I/O instead of letting it hang.
+            if (pollError_ != 0 && poll(DAOS_EQ_NOWAIT) < 0) {
+                finish(std::move(io), pollError_, 0);
                 return;
             }
             int rc = daos_event_init(&io->event, eq_, nullptr);
@@ -426,43 +429,32 @@ private:
             if (fini_rc != 0) {
                 NIXL_ERROR << "daos_event_fini failed: " << fini_rc;
             }
-            const int error = pollError_.load(std::memory_order_acquire);
-            finish(std::move(io),
-                   error != 0 ? error : (event_rc != 0 ? event_rc : fini_rc),
-                   bytes_read);
-        }
-
-        int
-        reapAfterPollError() {
-            int count = 0;
-            for (auto it = pending_.begin(); it != pending_.end();) {
-                daos_event_t *event = (it++)->first;
-                bool done = false;
-                // A poll error does not cancel I/O. Only finalize and notify the
-                // request after DAOS confirms completion and removes the event.
-                daos_event_test(event, DAOS_EQ_NOWAIT, &done);
-                if (done) {
-                    complete(event);
-                    ++count;
-                }
-            }
-            return count;
+            finish(std::move(io), event_rc != 0 ? event_rc : fini_rc, bytes_read);
         }
 
         int
         poll(int64_t timeout_us) {
-            if (pending_.empty()) {
+            if (pending_.empty() && pollError_ == 0) {
                 return 0;
             }
-            if (pollError_.load(std::memory_order_acquire) != 0) {
-                return reapAfterPollError();
-            }
-            const int count = daos_eq_poll(
-                eq_, 1, timeout_us, static_cast<unsigned>(completed_.size()), completed_.data());
+            // Waiting only for running events would skip network progress, and so hide a
+            // lasting error, when there are none.
+            const int count = daos_eq_poll(eq_,
+                                           pending_.empty() ? 0 : 1,
+                                           timeout_us,
+                                           static_cast<unsigned>(completed_.size()),
+                                           completed_.data());
             if (count < 0) {
-                NIXL_ERROR << "daos_eq_poll failed for lane " << laneId_ << ": " << count;
-                pollError_.store(count, std::memory_order_release);
-                return reapAfterPollError();
+                // This neither cancels I/O nor loses completions: a later poll returns them.
+                if (pollError_ == 0) {
+                    NIXL_ERROR << "daos_eq_poll failed for lane " << laneId_ << ": " << count;
+                }
+                pollError_ = count;
+                return count;
+            }
+            if (pollError_ != 0) {
+                NIXL_WARN << "daos_eq_poll recovered for lane " << laneId_;
+                pollError_ = 0;
             }
             for (int i = 0; i < count; ++i) {
                 complete(completed_[i]);
@@ -498,16 +490,15 @@ private:
 
                 if (!pending_.empty()) {
                     const int completed = poll(DAOS_EQ_NOWAIT);
-                    if (completed < 0) {
-                        std::this_thread::yield();
-                    } else if (!submitted && completed == 0 && queueEmpty() &&
-                               progressThreadDelay_ != 0) {
+                    if (!submitted && completed <= 0 && queueEmpty() && progressThreadDelay_ != 0) {
                         std::unique_lock<std::mutex> lock(queueMutex_);
                         queueCv_.wait_for(
                             lock, std::chrono::microseconds(progressThreadDelay_), [this] {
                                 return stopping_.load(std::memory_order_acquire) ||
                                     !submissions_.empty();
                             });
+                    } else if (completed < 0) {
+                        std::this_thread::yield();
                     }
                 }
             }
@@ -524,7 +515,7 @@ private:
         daos_handle_t eq_ = DAOS_HDL_INVAL;
         bool eqCreated_ = false;
         std::atomic<bool> stopping_{false};
-        std::atomic<int> pollError_{0};
+        int pollError_ = 0; // last daos_eq_poll error, 0 once a poll succeeds
         std::atomic<size_t> outstanding_{0};
         std::thread thread_;
         std::mutex queueMutex_;
@@ -763,13 +754,14 @@ public:
         if (progressThreadEnabled_) {
             return 0;
         }
+        int error = 0;
         for (auto &lane : lanes_) {
             const int rc = lane->progress();
             if (rc < 0) {
-                return rc;
+                error = rc;
             }
         }
-        return 0;
+        return error;
     }
 
 private:
