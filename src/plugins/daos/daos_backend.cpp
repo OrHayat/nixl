@@ -7,9 +7,11 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -19,12 +21,54 @@
 
 namespace {
 
+// Counts the I/O that DAOS still runs on one registered buffer. Requests share it, so it
+// outlives the registration.
+class bufferUse {
+public:
+    [[nodiscard]] bool
+    begin() {
+        inFlight_.fetch_add(1);
+        if (closed_.load()) {
+            end();
+            return false;
+        }
+        return true;
+    }
+
+    void
+    end() {
+        inFlight_.fetch_sub(1);
+    }
+
+    void
+    close() {
+        closed_.store(true);
+    }
+
+    [[nodiscard]] size_t
+    inFlight() const {
+        return inFlight_.load();
+    }
+
+private:
+    std::atomic<size_t> inFlight_{0};
+    std::atomic<bool> closed_{false};
+};
+
 struct daosOperation {
     uintptr_t data_ptr;
     size_t data_len;
     uint64_t offset;
     std::string path;
     std::shared_ptr<iDfsObject> object;
+    std::shared_ptr<bufferUse> buffer;
+};
+
+class nixlDaosBufferMetadata final : public nixlBackendMD {
+public:
+    nixlDaosBufferMetadata() : nixlBackendMD(true), use(std::make_shared<bufferUse>()) {}
+
+    std::shared_ptr<bufferUse> use;
 };
 
 class nixlDaosMetadata final : public nixlBackendMD {
@@ -122,20 +166,46 @@ castHandle(nixlBackendReqH *handle) {
 }
 
 void
+waitForBuffer(iDfsClient &client, bufferUse &buffer) {
+    buffer.close();
+    auto next_warning = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (buffer.inFlight() != 0) {
+        client.progress();
+        if (std::chrono::steady_clock::now() >= next_warning) {
+            NIXL_WARN << "memory deregistration is waiting for " << buffer.inFlight()
+                      << " DAOS operations";
+            next_warning += std::chrono::seconds(30);
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+}
+
+void
 submitPending(iDfsClient &client, nixlDaosBackendReqH *request) {
     NIXL_LOCK_GUARD(request->submissionLock_);
     while (request->nextOperation_ < request->operations_.size()) {
         const auto &op = request->operations_[request->nextOperation_];
-        auto completion =
-            [request, path = op.path, expected_size = op.data_len](int rc, size_t bytes_read) {
-                if (rc == 0 && bytes_read != expected_size) {
-                    rc = ENODATA;
-                }
-                if (rc != 0) {
-                    NIXL_ERROR << "libdfs transfer failed for '" << path << "': " << rc;
-                }
-                request->complete(rc == 0 ? NIXL_SUCCESS : NIXL_ERR_BACKEND);
-            };
+        auto *buffer = op.buffer.get();
+        if (buffer && !buffer->begin()) {
+            NIXL_ERROR << "DAOS transfer for '" << op.path << "' uses deregistered memory";
+            ++request->nextOperation_;
+            request->complete(NIXL_ERR_BACKEND);
+            continue;
+        }
+        auto completion = [request, buffer, path = op.path, expected_size = op.data_len](
+                              int rc, size_t bytes_read) {
+            if (rc == 0 && bytes_read != expected_size) {
+                rc = ENODATA;
+            }
+            if (rc != 0) {
+                NIXL_ERROR << "libdfs transfer failed for '" << path << "': " << rc;
+            }
+            // First: completing the request lets its owner free it, and the buffer use.
+            if (buffer) {
+                buffer->end();
+            }
+            request->complete(rc == 0 ? NIXL_SUCCESS : NIXL_ERR_BACKEND);
+        };
 
         int rc;
         try {
@@ -154,6 +224,9 @@ submitPending(iDfsClient &client, nixlDaosBackendReqH *request) {
             rc = EIO;
         }
 
+        if (rc != 0 && buffer) {
+            buffer->end();
+        }
         if (rc == EAGAIN) {
             return;
         }
@@ -210,6 +283,7 @@ nixlDaosEngine::registerMem(const nixlBlobDesc &mem,
                             nixlBackendMD *&out) {
     out = nullptr;
     if (nixl_mem == DRAM_SEG) {
+        out = new nixlDaosBufferMetadata();
         return NIXL_SUCCESS;
     }
     if (nixl_mem != OBJ_SEG) {
@@ -228,7 +302,11 @@ nixlDaosEngine::registerMem(const nixlBlobDesc &mem,
 
 nixl_status_t
 nixlDaosEngine::deregisterMem(nixlBackendMD *meta) {
-    delete static_cast<nixlDaosMetadata *>(meta);
+    // The core ignores a refusal, and the caller may free the memory once this returns.
+    if (auto *buffer = dynamic_cast<nixlDaosBufferMetadata *>(meta)) {
+        waitForBuffer(*client_, *buffer->use);
+    }
+    delete meta;
     return NIXL_SUCCESS;
 }
 
@@ -278,8 +356,13 @@ nixlDaosEngine::prepXfer(const nixl_xfer_op_t &operation,
             NIXL_ERROR << "libdfs open failed for '" << metadata->path << "': " << rc;
             return NIXL_ERR_BACKEND;
         }
-        operations.push_back(
-            {local[i].addr, local[i].len, remote[i].addr, metadata->path, std::move(object)});
+        const auto *buffer = static_cast<const nixlDaosBufferMetadata *>(local[i].metadataP);
+        operations.push_back({local[i].addr,
+                              local[i].len,
+                              remote[i].addr,
+                              metadata->path,
+                              std::move(object),
+                              buffer ? buffer->use : nullptr});
     }
     handle = new nixlDaosBackendReqH(operation, std::move(operations), syncMode_);
     return NIXL_SUCCESS;
