@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "daos_backend.h"
@@ -25,9 +26,18 @@ namespace {
 
 class MockDfsObject final : public iDfsObject {
 public:
-    explicit MockDfsObject(std::string path) : path(std::move(path)) {}
+    MockDfsObject(std::string path, std::shared_ptr<std::atomic<size_t>> releases)
+        : path(std::move(path)),
+          releases_(std::move(releases)) {}
+
+    ~MockDfsObject() override {
+        releases_->fetch_add(1, std::memory_order_relaxed);
+    }
 
     std::string path;
+
+private:
+    std::shared_ptr<std::atomic<size_t>> releases_;
 };
 
 class MockDfsClient final : public iDfsClient {
@@ -36,13 +46,28 @@ public:
     open(std::string_view path, bool write, std::shared_ptr<iDfsObject> &object) override {
         std::lock_guard<std::mutex> lock(mutex_);
         const std::string key(path);
+        if (openError != 0) {
+            return std::exchange(openError, 0);
+        }
+        if (write && readOnly) {
+            return EROFS;
+        }
         if (!write && files_.count(key) == 0) {
             return ENOENT;
         }
         files_[key];
-        object = std::make_shared<MockDfsObject>(key);
+        object = std::make_shared<MockDfsObject>(key, releases);
+        opens.fetch_add(1, std::memory_order_relaxed);
+        (write ? writeOpens : readOpens).fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
+
+    int openError = 0;
+    bool readOnly = false;
+    std::atomic<size_t> opens{0};
+    std::atomic<size_t> writeOpens{0};
+    std::atomic<size_t> readOpens{0};
+    std::shared_ptr<std::atomic<size_t>> releases = std::make_shared<std::atomic<size_t>>(0);
 
     int
     submitRead(const std::shared_ptr<iDfsObject> &object,
@@ -289,6 +314,87 @@ TEST_F(DaosEngineTest, WritesAndReadsAtOffset) {
     EXPECT_EQ(waitFor(*engine_, read_handle), NIXL_SUCCESS);
     EXPECT_EQ(destination, source);
     EXPECT_EQ(engine_->releaseReqH(read_handle), NIXL_SUCCESS);
+    EXPECT_EQ(engine_->deregisterMem(metadata), NIXL_SUCCESS);
+}
+
+nixl_status_t
+transferOnce(nixlDaosEngine &engine,
+             const std::string &agent,
+             nixl_xfer_op_t operation,
+             std::vector<char> &buffer,
+             uint64_t dev_id,
+             nixlBackendMD *metadata) {
+    nixl_meta_dlist_t local(DRAM_SEG);
+    nixl_meta_dlist_t remote(OBJ_SEG);
+    local.addDesc(nixlMetaDesc(reinterpret_cast<uintptr_t>(buffer.data()), buffer.size(), 0));
+    remote.addDesc(nixlMetaDesc(0, buffer.size(), dev_id, metadata));
+
+    nixlBackendReqH *handle = nullptr;
+    nixl_status_t status = engine.prepXfer(operation, local, remote, agent, handle);
+    if (status != NIXL_SUCCESS) {
+        return status;
+    }
+    status = engine.postXfer(operation, local, remote, agent, handle);
+    if (status == NIXL_IN_PROG) {
+        status = waitFor(engine, handle);
+    }
+    engine.releaseReqH(handle);
+    return status;
+}
+
+TEST_F(DaosEngineTest, OpensAtRegistrationAndReusesHandle) {
+    nixlBlobDesc registration(0, 16, 7, "kv/0");
+    nixlBackendMD *metadata = nullptr;
+    ASSERT_EQ(engine_->registerMem(registration, OBJ_SEG, metadata), NIXL_SUCCESS);
+    EXPECT_EQ(client_->writeOpens.load(), 1u);
+
+    // A new request per transfer, as LMCache makes them
+    std::vector<char> buffer(4, 'k');
+    for (const nixl_xfer_op_t operation : {NIXL_WRITE, NIXL_WRITE, NIXL_READ}) {
+        EXPECT_EQ(transferOnce(*engine_, init_.localAgent, operation, buffer, 7, metadata),
+                  NIXL_SUCCESS);
+    }
+    EXPECT_EQ(client_->opens.load(), 1u);
+    EXPECT_EQ(client_->releases->load(), 0u);
+
+    EXPECT_EQ(engine_->deregisterMem(metadata), NIXL_SUCCESS);
+    EXPECT_EQ(client_->releases->load(), 1u);
+}
+
+TEST_F(DaosEngineTest, ReadOnlyBackendOpensReadOnlyAtRegistration) {
+    client_->put("kv/1", {'r', 'r', 'r', 'r'});
+    client_->readOnly = true;
+
+    nixlBlobDesc registration(0, 16, 8, "kv/1");
+    nixlBackendMD *metadata = nullptr;
+    ASSERT_EQ(engine_->registerMem(registration, OBJ_SEG, metadata), NIXL_SUCCESS);
+    EXPECT_EQ(client_->readOpens.load(), 1u);
+
+    std::vector<char> buffer(4);
+    EXPECT_EQ(transferOnce(*engine_, init_.localAgent, NIXL_READ, buffer, 8, metadata),
+              NIXL_SUCCESS);
+    EXPECT_EQ(buffer, std::vector<char>(4, 'r'));
+    EXPECT_EQ(client_->opens.load(), 1u);
+    EXPECT_EQ(engine_->deregisterMem(metadata), NIXL_SUCCESS);
+}
+
+TEST_F(DaosEngineTest, OpensAtTransferWhenRegistrationOpenFails) {
+    client_->openError = EIO;
+    nixlBlobDesc registration(0, 16, 9, "kv/2");
+    nixlBackendMD *metadata = nullptr;
+    ASSERT_EQ(engine_->registerMem(registration, OBJ_SEG, metadata), NIXL_SUCCESS);
+    EXPECT_EQ(client_->opens.load(), 0u);
+
+    std::vector<char> buffer(4, 'w');
+    client_->openError = EIO;
+    EXPECT_EQ(transferOnce(*engine_, init_.localAgent, NIXL_WRITE, buffer, 9, metadata),
+              NIXL_ERR_BACKEND);
+
+    for (const nixl_xfer_op_t operation : {NIXL_WRITE, NIXL_READ, NIXL_WRITE}) {
+        EXPECT_EQ(transferOnce(*engine_, init_.localAgent, operation, buffer, 9, metadata),
+                  NIXL_SUCCESS);
+    }
+    EXPECT_EQ(client_->opens.load(), 1u);
     EXPECT_EQ(engine_->deregisterMem(metadata), NIXL_SUCCESS);
 }
 
